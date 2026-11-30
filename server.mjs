@@ -87,6 +87,9 @@ async function sql(query,params=[]) {
  if(!response.ok)throw jsonError(503,'Storage unavailable — retry');
  const result=await response.json();if(!Array.isArray(result.rows))throw jsonError(503,'Storage unavailable — retry');return result.rows;
 }
+function validPlannerMedia(assets) {
+ return Array.isArray(assets)&&assets.length<=4&&assets.every(m=>typeof m==='string'&&(galleryIds.has(m)||(/^media\/[a-zA-Z0-9_.\/-]+$/.test(m)&&!m.split('/').some(s=>s==='..'||s.startsWith('.'))&&fs.existsSync(path.join(root,m)))));
+}
 function validateDoc(input,title) {
  if(!input||typeof input!=='object'||Array.isArray(input))throw jsonError(400,'Invalid document');
  const doc={title:title??input.title,posts:input.posts};
@@ -95,10 +98,13 @@ function validateDoc(input,title) {
  if(!Array.isArray(doc.posts)||doc.posts.length<1||doc.posts.length>40)throw jsonError(400,'Use 1–40 posts');
  doc.posts=doc.posts.map(p=>{
   if(!p||typeof p.text!=='string'||p.text.length>25000)throw jsonError(400,'Post text must be at most 25,000 characters');
-  if(!Array.isArray(p.media)||p.media.length>4||p.media.some(m=>typeof m!=='string'||!(galleryIds.has(m)||(/^media\/[a-zA-Z0-9_.\/-]+$/.test(m)&&!m.split('/').some(s=>s==='..'||s.startsWith('.'))&&fs.existsSync(path.join(root,m))))))throw jsonError(400,'Invalid media (maximum four local gallery or media items)');
+  if(!validPlannerMedia(p.media))throw jsonError(400,'Invalid media (maximum four local gallery or media items)');
   if(p.quote!==null&&p.quote!==undefined&&(!['decisionmodels_','reaxlabs'].includes(p.quote.account)||typeof p.quote.text!=='string'||p.quote.text.length>1000))throw jsonError(400,'Invalid quote');
+  if(p.quote?.media!==undefined&&!validPlannerMedia(p.quote.media))throw jsonError(400,'Invalid quote media');
   if(p.note!==undefined&&(typeof p.note!=='string'||p.note.length>2000))throw jsonError(400,'Private note must be at most 2,000 characters');
-  return {text:p.text,media:p.media,quote:p.quote||null,note:p.note||''};
+  const post={text:p.text,media:p.media,quote:p.quote||null,note:p.note||''};
+  if(p.account!==undefined&&p.account!==null){if(!['airesearch12','decisionmodels','reaxlabs'].includes(p.account))throw jsonError(400,'Invalid post account');post.account=p.account;}
+  return post;
  });return doc;
 }
 async function readJSON(req) {
@@ -270,16 +276,19 @@ function shareMedia(id){
 }
 function buildShare(row,token) {
  const allowed=new Set(shareAssets);let og=null;
+ const assets=ids=>(ids||[]).map(shareMedia).filter(Boolean).map(({src,type,poster,alt,og:preview})=>{
+  allowed.add(src);if(poster)allowed.add(poster);if(!og&&preview)og=preview;
+  return {src,type,poster,alt};
+ });
  const posts=row.doc.posts.map((p,i)=>{
-  const media=(p.media||[]).map(shareMedia).filter(Boolean);
-  for(const m of media){allowed.add(m.src);if(m.poster)allowed.add(m.poster);if(!og&&m.og)og=m.og;}
-  const q=p.quote?{handle:p.quote.account,name:p.quote.account==='reaxlabs'?'REAX Labs':'Decision Models',avatar:p.quote.account==='reaxlabs'?'media/av_r.jpg':'media/av_d.png',text:p.quote.text,media:[]}:null;
+  const media=assets(p.media);
+  const q=p.quote?{...view.author(p.quote.account==='reaxlabs'?'reaxlabs':'decisionmodels'),handle:p.quote.account,text:p.quote.text,media:assets(p.quote.media)}:null;
   const clean=t=>String(t??'').replace(/⟨pending:[^⟩]*⟩/g,'⟨pending:⟩');if(q)q.text=clean(q.text);
-  return view.postHTML({n:i+1,account:row.doc.account,text:clean(p.text),notes:'',media:media.map(({src,type,poster,alt})=>({src,type,poster,alt})),quote:q},i,row.doc.posts.length);
+  return view.postHTML({n:i+1,account:p.account??row.doc.account,text:clean(p.text),notes:'',media,quote:q},i,row.doc.posts.length);
  });
  const first=String(row.doc.posts[0]?.text||'').replace(/⟨pending:[^⟩]*⟩/g,'…').split('\n').map(s=>s.trim()).find(Boolean)||row.doc.title;
  const title=first.length>90?first.slice(0,88).trimEnd()+'…':first;
- const who=view.author(row.doc.account);
+ const who=view.author(row.doc.posts[0]?.account??row.doc.account);
  return {allowed,who,og:og||who.avatar,title,count:row.doc.posts.length,body:posts.join('')};
 }
 async function loadShare(token){
